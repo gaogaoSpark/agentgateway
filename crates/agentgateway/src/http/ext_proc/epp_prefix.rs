@@ -503,18 +503,25 @@ impl PrefixCacheComputer {
 /// 4-byte boundary and read as little-endian `u32`s. Same prefix text ⇒ same pseudo-tokens
 /// ⇒ same approximate hashes, which is all the approximate index needs.
 ///
+/// Chat `tools` are part of the prompt, so their bytes lead the stream like in the EPP
+/// (`chatCompletionsBytes`). They are serialized compactly in the client's key order, which
+/// is not byte-identical to Go's `json.Marshal` (sorted keys, HTML escaping). That is fine:
+/// the EPP adopts the envelope's hashes as-is and never recomputes them, so the chain only
+/// has to be stable across requests hashed by the gateway.
+///
 /// Returns `None` for shapes whose byte flattening is not reproduced here (multimodal
-/// content blocks, chat requests carrying `tools`, embeddings, responses API, ...); the EPP
-/// then estimates on its own.
+/// content blocks, embeddings, responses API, ...); the EPP then estimates on its own.
 fn estimate_tokens(body: &Map<String, Value>) -> Option<Vec<Vec<u32>>> {
 	if let Some(messages) = body.get("messages") {
-		// `chatCompletionsBytes` prepends json.Marshal(tools); reproducing Go's struct
-		// field order byte-for-byte is brittle, so fail open instead.
-		if body.get("tools").is_some_and(|t| !t.is_null()) {
-			return None;
-		}
 		let messages = messages.as_array()?;
 		let mut out = Vec::new();
+		match body.get("tools") {
+			None | Some(Value::Null) => {},
+			// The EPP treats an empty list as no tools.
+			Some(Value::Array(tools)) if tools.is_empty() => {},
+			Some(tools @ Value::Array(_)) => serde_json::to_writer(&mut out, tools).ok()?,
+			Some(_) => return None,
+		}
 		for msg in messages {
 			let msg = msg.as_object()?;
 			if let Some(role) = msg.get("role").and_then(Value::as_str) {
@@ -828,10 +835,10 @@ mod tests {
 
 	#[test]
 	fn estimate_tokens_fail_open_on_unsupported_shapes() {
-		// tools: Go prepends json.Marshal(tools); not reproduced.
+		// tools that are not a list
 		assert_eq!(
 			estimate_tokens(&body(
-				r#"{"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function"}]}"#
+				r#"{"messages":[{"role":"user","content":"x"}],"tools":"nope"}"#
 			)),
 			None
 		);
@@ -851,6 +858,39 @@ mod tests {
 			))
 			.is_some()
 		);
+	}
+
+	/// `tools` are hashed by the gateway (leading the byte stream) instead of forcing the
+	/// request back to the EPP with its whole prompt.
+	#[test]
+	fn estimate_tokens_include_chat_tools() {
+		let plain = body(r#"{"messages":[{"role":"user","content":"x"}]}"#);
+		let with_tools = body(
+			r#"{"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"get_weather"}}]}"#,
+		);
+		let mut expected = br#"[{"type":"function","function":{"name":"get_weather"}}]"#.to_vec();
+		expected.extend_from_slice(b"userx");
+		assert_eq!(
+			estimate_tokens(&with_tools),
+			Some(vec![pack_bytes(&expected)])
+		);
+		assert_ne!(estimate_tokens(&with_tools), estimate_tokens(&plain));
+
+		// Whitespace in the client's JSON does not change the stream.
+		let spaced = body(
+			r#"{"messages":[{"role":"user","content":"x"}],"tools":[ { "type": "function", "function": { "name": "get_weather" } } ]}"#,
+		);
+		assert_eq!(estimate_tokens(&spaced), estimate_tokens(&with_tools));
+
+		// Different tools are a different prompt prefix.
+		let other = body(
+			r#"{"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"get_time"}}]}"#,
+		);
+		assert_ne!(estimate_tokens(&other), estimate_tokens(&with_tools));
+
+		// An empty list is the same as no tools.
+		let empty = body(r#"{"messages":[{"role":"user","content":"x"}],"tools":[]}"#);
+		assert_eq!(estimate_tokens(&empty), estimate_tokens(&plain));
 	}
 
 	#[test]

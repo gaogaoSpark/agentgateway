@@ -21,7 +21,7 @@ EPP 只接 hash 做调度。网关有多个副本可以摊这部分 CPU，EPP �
   max_output_tokens / cache_salt` + 一个信封键 `x-agentgateway-prefix-cache`，信封里放每个 prompt 的
   `tokenCount` 和 `approximateHashes`（base64 小端 u64）。**不发 messages / prompt / tools 正文，不发 token ids。**
 - EPP 返回后只采纳它的 header 变更（目标 endpoint），body 换回客户端原文发给 vLLM。vLLM 永远看不到信封。
-- 算不出 hash 的形状（多模态 content、带 tools 的 chat、embeddings、responses）fail-open：
+- 算不出 hash 的形状（多模态 content、embeddings、responses）fail-open：
   发带正文的投影、不带信封，EPP 自己算，功能不受影响。
 
 关掉开关就是上游原始行为，一行代码路径都不进。

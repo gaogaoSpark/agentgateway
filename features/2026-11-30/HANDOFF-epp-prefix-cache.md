@@ -92,7 +92,9 @@ token），不配 `vllm` 后端时 approximate producer 用的就是伪 token �
 
 网关配置 `approximateTokenSource`：
 - `estimate`（默认）：Rust 复刻 `tokenizer/estimate.go` 的 `packBytes`，本地算，**不调 /render**。
-  不支持的形状 fail-open（多模态 block、chat 带 `tools`、embeddings/responses）。
+  不支持的形状 fail-open（多模态 block、embeddings/responses）。chat 的 `tools` 由网关算进 hash
+  （紧凑 JSON、客户端键序，拼在 messages 之前；2026-11-30 改），不再因此回退；这段字节不保证与 Go
+  `json.Marshal(tools)` 逐字节一致，EPP 直接采纳信封所以不需要对齐。
 - `render`：真 token，对应 EPP 配了 `vllm` 后端。
 
 precise 链始终用 /render 真 token。两条链都开且 approximate 是 `estimate` 时，网关**不发**
@@ -300,7 +302,7 @@ EPP 卡得更久就更多，仍无上界。
 1. 只发 hash + tokenCount（已做）：投影 2.38× → 1.03×。
 1b. **有信封时剥掉正文**（已做，2026-11-12 晚）：`epp_body.rs` 新增 `EPP_ENVELOPE_FIELDS`
    = `model/stream/max_tokens/max_completion_tokens/max_output_tokens/cache_salt`，hash 算出来后
-   `fields.retain(...)` 只留这 6 个标量 + 信封；算不出来（多模态、tools 等 fail-open）才保留
+   `fields.retain(...)` 只留这 6 个标量 + 信封；算不出来（多模态等 fail-open）才保留
    `messages/prompt/tools` 让 EPP 自己算。EPP gateway-parser 快路径只读这 6 个字段 + 信封，已核实
    （`gatewayBody` 结构体 + director 只读 `Body.Model/Stream/MaxOutputTokens/Payload`）。
    实测发给 EPP 的 body：7 KB → 621 B，69 KB → 3.2 KB，690 KB → 22 KB（**0.03×**，只剩 hash 数组）。

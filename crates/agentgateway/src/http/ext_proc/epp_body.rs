@@ -228,6 +228,18 @@ mod tests {
 		);
 		assert!(projected.len() * 4 < original.len());
 
+		// Tools are hashed by the gateway too, so they are stripped like the rest of the prompt.
+		let mut req = request(
+			r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"auto"}"#,
+		);
+		project_for_epp(&mut req, Some(&pc)).await.unwrap().unwrap();
+		let obj: Map<String, Value> =
+			serde_json::from_slice(req.body().known_bytes().unwrap()).unwrap();
+		assert!(obj.contains_key(epp_prefix::ENVELOPE_FIELD));
+		assert!(obj.get("tools").is_none(), "tools must not reach the EPP");
+		assert!(obj.get("tool_choice").is_none());
+		assert!(obj.get("messages").is_none());
+
 		// Fail-open (no hashes computable): prompt content stays so the EPP can tokenize.
 		let mut req = request(
 			r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}"#,

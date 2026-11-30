@@ -48,8 +48,11 @@ upstream 响应 body ──原样──> client；trailers ──> EPP ──mut
 
 - **开关关闭**（默认）：请求路径与上游一致；但 `response_body_mode = None` + trailers 透传**始终生效**。
 - **fail-open**：空 body、非 identity 的 `Content-Encoding`、超过缓冲上限、非对象 JSON、多模态、
-  chat 带 `tools`、`/render` 不可达、信封编码失败 —— 都只打 warn，退回"不带信封的投影"或原样转发，
+  `/render` 不可达、信封编码失败 —— 都只打 warn，退回"不带信封的投影"或原样转发，
   EPP 自行兜底。
+- **chat 带 `tools`**：`estimate` 模式下 tools 由网关算进 hash（紧凑 JSON、客户端键序，拼在 messages
+  之前），算完和正文一起剥掉，不发给 EPP。这段字节与 Go EPP 自己 `json.Marshal(tools)` 的结果不保证
+  逐字节一致，所以带 tools 的请求一旦回退到 EPP 自己算，会落在另一套 hash 上。
 - **EPP 采纳条件**：model、cache salt、prompt 数、token 数、block 参数、算法、seed 全部一致；
   任一不符 EPP 回退本地计算（debug 日志含 "recomputing"）。
 
