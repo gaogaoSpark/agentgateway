@@ -40,7 +40,7 @@
 | `crates/agentgateway/src/http/ext_proc/epp_body.rs` | `EPP_BODY_FIELDS` 增加 `cache_salt`；`project_for_epp` 增加 `prefix: Option<&PrefixCacheComputer>` 参数，算好后把信封塞进投影 |
 | `crates/agentgateway/src/http/ext_proc.rs` | `EPP_BODY_PROJECTION_ENV` + `epp_body_projection_enabled()` 开关；`InferenceRouting` / `InferenceRoutingConfig` 增加 `prefix_cache`；`InferencePoolRouter` 持有 `PrefixCacheComputer`，`mutate_request` 在开关打开时走 `project_for_epp` / `restore_original`；`response_body_mode` 改为 `None`（不受开关控制）；`relay_response_trailers` 透传 trailers |
 | `crates/agentgateway/src/http/ext_proc_tests.rs`、`tests/tests/dfp.rs` | 结构体字面量补 `prefix_cache: None` |
-| `crates/agentgateway/src/types/agent_xds.rs` | xDS 转换 InferenceRouting 时 `prefix_cache: epp_prefix::default_from_env()` |
+| `crates/agentgateway/src/types/agent_xds.rs` | xDS 转换 InferenceRouting 时 `prefix_cache: None`（xDS 无该字段；`build()` 时回落到进程级默认 `default_from_env()`） |
 | 根 `Cargo.toml` | `twox-hash` 打开 `xxhash64` feature |
 
 ## 开关：`AGENTGATEWAY_EPP_BODY_PROJECTION`

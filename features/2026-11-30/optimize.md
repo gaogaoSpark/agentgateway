@@ -1,7 +1,7 @@
 # agentgateway 侧优化说明：EPP 前缀缓存 hash 下移
 
 分支 `yaochen/epp-prefix-cache-offload`（基于 ea560864）。配套 EPP 改动见
-`/data/code/llm-d-inference-scheduler-internal/optimize.md`。详细设计与交接见 `HANDOFF-epp-prefix-cache.md`。
+`/data/code/llm-d-inference-scheduler-internal/optimize.md`。详细设计与交接见本目录 `HANDOFF-epp-prefix-cache.md`。
 
 ## 目标
 

@@ -1,4 +1,3 @@
-use std::convert::Infallible;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -79,7 +78,7 @@ pub fn epp_body_projection_enabled() -> bool {
 
 struct ResponseLoopContext<'a> {
 	response: Option<&'a mut http::Response>,
-	body_tx: &'a mut Sender<Result<Frame<Bytes>, Infallible>>,
+	body_tx: &'a mut Sender<Result<Frame<Bytes>, http::Error>>,
 	fsm: &'a mut ResponseFlowFsm,
 	send_headers: bool,
 	ignore_mode_override: bool,
@@ -88,7 +87,7 @@ struct ResponseLoopContext<'a> {
 
 struct RequestLoopContext<'a> {
 	request: Option<&'a mut http::Request>,
-	body_tx: &'a mut Sender<Result<Frame<Bytes>, Infallible>>,
+	body_tx: &'a mut Sender<Result<Frame<Bytes>, http::Error>>,
 	fsm: &'a mut RequestFlowFsm,
 	send_headers: bool,
 	ignore_mode_override: bool,
@@ -908,7 +907,7 @@ impl ExtProcInstance {
 
 	async fn forward_response_stream_continuation(
 		mut rx: Receiver<ProcessingResponse>,
-		mut tx_chunk: Sender<Result<Frame<Bytes>, Infallible>>,
+		mut tx_chunk: Sender<Result<Frame<Bytes>, http::Error>>,
 		response_trailers: Arc<Mutex<Option<http::HeaderMap>>>,
 		send_response_body: bool,
 		send_response_headers: bool,
@@ -950,7 +949,7 @@ impl ExtProcInstance {
 	// forwarded so the response is never truncated.
 	async fn relay_response_trailers(
 		mut body: http::Body,
-		mut tx_chunk: Sender<Result<Frame<Bytes>, Infallible>>,
+		mut tx_chunk: Sender<Result<Frame<Bytes>, http::Error>>,
 		mut rx: Receiver<ProcessingResponse>,
 		tx: Sender<ProcessingRequest>,
 		metadata_context: Option<Arc<Metadata>>,
@@ -963,7 +962,10 @@ impl ExtProcInstance {
 			let frame = match body.frame().await.transpose() {
 				Ok(frame) => frame,
 				Err(error) => {
+					// Surface the upstream body error to the client instead of ending the body
+					// cleanly, which would look like a silently truncated response.
 					warn!("response trailer relay stopped reading body: {error}");
+					let _ = tx_chunk.send(Err(error)).await;
 					return;
 				},
 			};
@@ -1599,7 +1601,7 @@ impl ExtProcInstance {
 
 	async fn forward_body_to_channel(
 		mut body: http::Body,
-		tx_chunk: Sender<Result<Frame<Bytes>, Infallible>>,
+		tx_chunk: Sender<Result<Frame<Bytes>, http::Error>>,
 		body_error_message: &'static str,
 	) -> Result<(), Error> {
 		while let Some(frame) = body
@@ -1618,7 +1620,7 @@ impl ExtProcInstance {
 
 	fn spawn_forward_body_to_channel(
 		body: http::Body,
-		tx_chunk: Sender<Result<Frame<Bytes>, Infallible>>,
+		tx_chunk: Sender<Result<Frame<Bytes>, http::Error>>,
 		body_error_message: &'static str,
 	) {
 		tokio::task::spawn(async move {

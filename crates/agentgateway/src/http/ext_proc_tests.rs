@@ -5709,6 +5709,94 @@ mod body_streaming_and_trailers {
 		assert_eq!(collected.trailers(), Some(&trailers));
 		assert_eq!(collected.to_bytes().as_ref(), b"upstream-response");
 	}
+
+	/// With `responseBodyMode=None` the body is relayed only so its trailers reach ext_proc.
+	/// The body itself must still reach the client untouched.
+	#[tokio::test]
+	async fn response_body_passes_through_when_relaying_trailers_only() {
+		let tracker = MetadataTracker::new();
+		let requests = tracker.requests.clone();
+		let ext_proc = ExtProcMock::new(move || tracker.clone()).spawn().await;
+		let processing_options = ext_proc::ProcessingOptions {
+			request_body_mode: ext_proc::BodySendMode::None,
+			response_body_mode: ext_proc::BodySendMode::None,
+			request_header_mode: ext_proc::HeaderSendMode::Send,
+			response_header_mode: ext_proc::HeaderSendMode::Send,
+			request_trailer_mode: ext_proc::TrailerSendMode::Skip,
+			response_trailer_mode: ext_proc::TrailerSendMode::Send,
+			..Default::default()
+		};
+		let mut ext_proc_request =
+			build_ext_proc_request_for_test(ext_proc.address, processing_options);
+
+		let mut trailers = ::http::HeaderMap::new();
+		trailers.insert("grpc-status", "0".parse().unwrap());
+		let frames = tokio_stream::iter(vec![
+			Ok::<Frame<bytes::Bytes>, http::Error>(Frame::data(bytes::Bytes::from_static(
+				b"upstream-response",
+			))),
+			Ok::<Frame<bytes::Bytes>, http::Error>(Frame::trailers(trailers.clone())),
+		]);
+		let mut resp = http::Response::new(Body::new(http_body_util::StreamBody::new(frames)));
+		let _ = ext_proc_request
+			.mutate_response(&mut resp, None)
+			.await
+			.unwrap();
+
+		let collected = resp.into_body().collect().await.unwrap();
+		assert_eq!(collected.trailers(), Some(&trailers));
+		assert_eq!(collected.to_bytes().as_ref(), b"upstream-response");
+		assert!(
+			requests.lock().unwrap().iter().any(|request| matches!(
+				request.request,
+				Some(proto::processing_request::Request::ResponseTrailers(_))
+			)),
+			"trailers must be relayed to ext_proc when responseBodyMode=None"
+		);
+	}
+
+	/// An upstream body error must reach the client instead of ending the relayed body
+	/// cleanly, which would look like a silently truncated response.
+	#[tokio::test]
+	async fn response_body_error_is_forwarded_when_relaying_trailers() {
+		let tracker = MetadataTracker::new();
+		let ext_proc = ExtProcMock::new(move || tracker.clone()).spawn().await;
+		let processing_options = ext_proc::ProcessingOptions {
+			request_body_mode: ext_proc::BodySendMode::None,
+			response_body_mode: ext_proc::BodySendMode::None,
+			request_header_mode: ext_proc::HeaderSendMode::Send,
+			response_header_mode: ext_proc::HeaderSendMode::Send,
+			request_trailer_mode: ext_proc::TrailerSendMode::Skip,
+			response_trailer_mode: ext_proc::TrailerSendMode::Send,
+			..Default::default()
+		};
+		let mut ext_proc_request =
+			build_ext_proc_request_for_test(ext_proc.address, processing_options);
+
+		let frames = tokio_stream::iter(vec![
+			Ok::<Frame<bytes::Bytes>, http::Error>(Frame::data(bytes::Bytes::from_static(
+				b"partial-response",
+			))),
+			Err::<Frame<bytes::Bytes>, http::Error>(http::Error::new(std::io::Error::other(
+				"upstream boom",
+			))),
+		]);
+		let mut resp = http::Response::new(Body::new(http_body_util::StreamBody::new(frames)));
+		let _ = ext_proc_request
+			.mutate_response(&mut resp, None)
+			.await
+			.unwrap();
+
+		let error = resp
+			.into_body()
+			.collect()
+			.await
+			.expect_err("upstream body error must surface to the client");
+		assert!(
+			error.to_string().contains("upstream boom"),
+			"unexpected error: {error}"
+		);
+	}
 }
 
 // CEL metadata_context and ext_proc request/response attribute evaluation.
