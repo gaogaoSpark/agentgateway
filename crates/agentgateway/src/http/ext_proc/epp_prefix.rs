@@ -531,15 +531,8 @@ fn estimate_tokens(body: &Map<String, Value>) -> Option<Vec<Vec<u32>>> {
 				None | Some(Value::Null) => {},
 				Some(Value::String(content)) => out.extend_from_slice(content.as_bytes()),
 				Some(Value::Array(blocks)) => {
-					// Only text blocks; anything else is multimodal and handled by the EPP.
 					for block in blocks {
-						let block = block.as_object()?;
-						if block.get("type").and_then(Value::as_str) != Some("text") {
-							return None;
-						}
-						if let Some(text) = block.get("text").and_then(Value::as_str) {
-							out.extend_from_slice(text.as_bytes());
-						}
+						append_content_block(&mut out, block)?;
 					}
 				},
 				Some(_) => return None,
@@ -567,7 +560,72 @@ fn estimate_tokens(body: &Map<String, Value>) -> Option<Vec<Vec<u32>>> {
 			_ => None,
 		};
 	}
+	// `/v1/embeddings` (`input`) and `/v1/responses` (`instructions` + `tools` + `input`).
+	// Serialized compactly with the client's key order; the envelope's hashes are adopted
+	// as-is, so this only has to be stable, not identical to the EPP's own estimate.
+	if let Some(input) = body.get("input") {
+		let mut out = Vec::new();
+		for key in ["instructions", "tools"] {
+			if let Some(v) = body.get(key) {
+				serde_json::to_writer(&mut out, v).ok()?;
+			}
+		}
+		match input {
+			Value::Null => return None,
+			Value::String(s) => out.extend_from_slice(s.as_bytes()),
+			// Embeddings accept token ids directly; hash them as they are.
+			Value::Array(items) if items.iter().all(Value::is_number) => {
+				return Some(vec![to_u32s(items)?]);
+			},
+			other => serde_json::to_writer(&mut out, other).ok()?,
+		}
+		if out.is_empty() {
+			return None;
+		}
+		return Some(vec![pack_bytes(&out)]);
+	}
 	None
+}
+
+/// Append one chat content block to the pseudo-token byte stream. Text contributes its text;
+/// multimodal blocks contribute their asset reference verbatim (the base64 data URL of an
+/// image, an audio payload, ...), which is what makes the block's content part of the hash.
+/// Unknown block types contribute their compact JSON so an unfamiliar shape still hashes
+/// instead of forcing the whole prompt back to the EPP.
+fn append_content_block(out: &mut Vec<u8>, block: &Value) -> Option<()> {
+	let obj = block.as_object()?;
+	match obj.get("type").and_then(Value::as_str) {
+		Some("text") => {
+			if let Some(text) = obj.get("text").and_then(Value::as_str) {
+				out.extend_from_slice(text.as_bytes());
+			}
+		},
+		Some("image_url") => append_nested_str(out, obj, "image_url", "url")?,
+		Some("video_url") => append_nested_str(out, obj, "video_url", "url")?,
+		Some("input_audio") => {
+			if let Some(audio) = obj.get("input_audio").and_then(Value::as_object) {
+				if let Some(data) = audio.get("data").and_then(Value::as_str) {
+					out.extend_from_slice(data.as_bytes());
+				}
+				if let Some(format) = audio.get("format").and_then(Value::as_str) {
+					out.extend_from_slice(format.as_bytes());
+				}
+			}
+		},
+		_ => serde_json::to_writer(out, block).ok()?,
+	}
+	Some(())
+}
+
+fn append_nested_str(
+	out: &mut Vec<u8>,
+	obj: &Map<String, Value>,
+	outer: &str,
+	inner: &str,
+) -> Option<()> {
+	let value = obj.get(outer)?.as_object()?.get(inner)?.as_str()?;
+	out.extend_from_slice(value.as_bytes());
+	Some(())
 }
 
 /// `tokenizer.packBytes`: zero-pad to 4 bytes, read little-endian `u32`s.
@@ -842,15 +900,8 @@ mod tests {
 			)),
 			None
 		);
-		// multimodal block
-		assert_eq!(
-			estimate_tokens(&body(
-				r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"u"}}]}]}"#
-			)),
-			None
-		);
-		// neither messages nor prompt
-		assert_eq!(estimate_tokens(&body(r#"{"input":"x"}"#)), None);
+		// no messages, prompt or input
+		assert_eq!(estimate_tokens(&body(r#"{"foo":"x"}"#)), None);
 		// tools: null is treated as absent
 		assert!(
 			estimate_tokens(&body(
@@ -891,6 +942,46 @@ mod tests {
 		// An empty list is the same as no tools.
 		let empty = body(r#"{"messages":[{"role":"user","content":"x"}],"tools":[]}"#);
 		assert_eq!(estimate_tokens(&empty), estimate_tokens(&plain));
+	}
+
+	/// Multimodal content is hashed locally from the asset reference (base64 data URL, audio
+	/// payload, ...) instead of falling back to shipping the whole prompt to the EPP.
+	#[test]
+	fn estimate_tokens_include_multimodal_assets() {
+		let with = |url: &str| {
+			body(&format!(
+				r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"what is this"}},{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#
+			))
+		};
+		let a = with("data:image/png;base64,AAA");
+		assert!(estimate_tokens(&a).is_some());
+		assert_ne!(
+			estimate_tokens(&a),
+			estimate_tokens(&with("data:image/png;base64,BBB")),
+			"different image bytes must hash differently"
+		);
+		assert_eq!(
+			estimate_tokens(&a),
+			estimate_tokens(&with("data:image/png;base64,AAA"))
+		);
+		let mut raw = b"userwhat is this".to_vec();
+		raw.extend_from_slice(b"data:image/png;base64,AAA");
+		assert_eq!(estimate_tokens(&a), Some(vec![pack_bytes(&raw)]));
+
+		// Unknown block types hash their compact JSON instead of failing open.
+		assert!(
+			estimate_tokens(&body(
+				r#"{"messages":[{"role":"user","content":[{"type":"document","source":"x"}]}]}"#
+			))
+			.is_some()
+		);
+
+		// `/v1/embeddings` and `/v1/responses` are hashed through `input`.
+		assert!(estimate_tokens(&body(r#"{"input":"hello"}"#)).is_some());
+		assert_eq!(
+			estimate_tokens(&body(r#"{"input":[1,2,3]}"#)),
+			Some(vec![vec![1, 2, 3]])
+		);
 	}
 
 	#[test]

@@ -5710,6 +5710,63 @@ mod body_streaming_and_trailers {
 		assert_eq!(collected.to_bytes().as_ref(), b"upstream-response");
 	}
 
+	/// A buffered body arrives as one frame; it must still reach ext_proc as bounded gRPC
+	/// messages, otherwise a body over the processor's receive limit (4 MiB by default)
+	/// fails the request with "no more response messages".
+	#[tokio::test]
+	async fn buffered_request_body_is_sent_in_bounded_messages() {
+		let payload = bytes::Bytes::from(vec![b'a'; 5 * 1024 * 1024 + 123]);
+		let tracker = MetadataTracker::new();
+		let requests = tracker.requests.clone();
+		let ext_proc = ExtProcMock::new(move || tracker.clone()).spawn().await;
+		let processing_options = ext_proc::ProcessingOptions {
+			request_body_mode: ext_proc::BodySendMode::FullDuplexStreamed,
+			response_body_mode: ext_proc::BodySendMode::None,
+			request_header_mode: ext_proc::HeaderSendMode::Send,
+			response_header_mode: ext_proc::HeaderSendMode::Send,
+			request_trailer_mode: ext_proc::TrailerSendMode::Send,
+			response_trailer_mode: ext_proc::TrailerSendMode::Skip,
+			..Default::default()
+		};
+		let mut ext_proc_request =
+			build_ext_proc_request_for_test(ext_proc.address, processing_options);
+
+		// A buffered body, as left behind by `inspect_body`, is a single frame.
+		let mut req = crate::proxy::request_builder::RequestBuilder::new(Method::POST, "http://lo")
+			.body(Body::from(payload.clone()))
+			.build()
+			.unwrap();
+		let _ = req.body_mut().inspect(16 * 1024 * 1024).await.unwrap();
+		let _ = ext_proc_request.mutate_request(&mut req).await.unwrap();
+		let collected = req.into_body().collect().await.unwrap().to_bytes();
+		assert_eq!(collected.len(), payload.len());
+
+		let captured = requests.lock().unwrap();
+		let bodies: Vec<&proto::HttpBody> = captured
+			.iter()
+			.filter_map(|r| match &r.request {
+				Some(proto::processing_request::Request::RequestBody(b)) => Some(b),
+				_ => None,
+			})
+			.collect();
+		assert!(bodies.len() > 1, "a 5 MiB body must be split");
+		assert!(
+			bodies.iter().all(|b| b.body.len() <= 256 * 1024),
+			"bodies: {:?}",
+			bodies.iter().map(|b| b.body.len()).collect::<Vec<_>>()
+		);
+		assert_eq!(
+			bodies.iter().map(|b| b.body.len()).sum::<usize>(),
+			payload.len()
+		);
+		assert_eq!(
+			bodies.iter().filter(|b| b.end_of_stream).count(),
+			1,
+			"exactly one end-of-stream marker"
+		);
+		assert!(bodies.last().unwrap().end_of_stream);
+	}
+
 	/// With `responseBodyMode=None` the body is relayed only so its trailers reach ext_proc.
 	/// The body itself must still reach the client untouched.
 	#[tokio::test]

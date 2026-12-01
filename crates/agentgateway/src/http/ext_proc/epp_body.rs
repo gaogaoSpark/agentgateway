@@ -240,11 +240,30 @@ mod tests {
 		assert!(obj.get("tool_choice").is_none());
 		assert!(obj.get("messages").is_none());
 
-		// Fail-open (no hashes computable): prompt content stays so the EPP can tokenize.
+		// Multimodal content is hashed from the asset reference too, so the image and the
+		// surrounding prompt are stripped like any other chat request.
 		let mut req = request(
-			r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}"#,
+			r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}]}"#,
 		);
 		project_for_epp(&mut req, Some(&pc)).await.unwrap().unwrap();
+		let obj: Map<String, Value> =
+			serde_json::from_slice(req.body().known_bytes().unwrap()).unwrap();
+		assert!(obj.contains_key(epp_prefix::ENVELOPE_FIELD));
+		assert!(obj.get("messages").is_none());
+
+		// Fail-open: when hashing itself fails (here /render is unreachable), the prompt
+		// content stays so the EPP can tokenize on its own.
+		let failing = epp_prefix::PrefixCache {
+			tokenizer_url: "http://127.0.0.1:1".into(),
+			disable_precise: false,
+			..Default::default()
+		};
+		let failing = PrefixCacheComputer::new(std::sync::Arc::new(failing)).unwrap();
+		let mut req = request(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#);
+		project_for_epp(&mut req, Some(&failing))
+			.await
+			.unwrap()
+			.unwrap();
 		let obj: Map<String, Value> =
 			serde_json::from_slice(req.body().known_bytes().unwrap()).unwrap();
 		assert!(obj.contains_key("messages"));

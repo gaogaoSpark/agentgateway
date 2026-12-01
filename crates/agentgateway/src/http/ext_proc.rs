@@ -76,6 +76,13 @@ pub fn epp_body_projection_enabled() -> bool {
 	})
 }
 
+/// Largest body payload sent to ext_proc in one `ProcessingRequest`. Each body frame becomes
+/// one gRPC message, and gRPC servers reject messages over their receive limit (4 MiB by
+/// default in grpc-go). A buffered body (for example a request body the gateway inspected to
+/// compute prefix-cache hashes) arrives as one frame, so the message size must not depend on
+/// how the body was buffered.
+const EXTPROC_BODY_CHUNK_BYTES: usize = 256 * 1024;
+
 struct ResponseLoopContext<'a> {
 	response: Option<&'a mut http::Response>,
 	body_tx: &'a mut Sender<Result<Frame<Bytes>, http::Error>>,
@@ -1540,33 +1547,51 @@ impl ExtProcInstance {
 			// support buffering...
 			.map_err(|e| Error::BodyBuffer(format!("{body_error_message}: {e}")))?
 		{
-			let request = Some(if frame.is_data() {
-				let frame = frame.into_data().expect("already checked");
+			if frame.is_data() {
+				let data = frame.into_data().expect("already checked");
 				let end_of_stream = body.is_end_stream();
 				sent_end_stream |= end_of_stream;
 				trace!("sending body chunk...",);
-				body_direction.body_message(HttpBody {
-					body: frame,
-					end_of_stream,
-				})
-			} else if frame.is_trailers() {
-				if !send_trailers {
-					continue;
+				let mut offset = 0;
+				loop {
+					let end = (offset + EXTPROC_BODY_CHUNK_BYTES).min(data.len());
+					let last = end == data.len();
+					tx.send(ProcessingRequest {
+						request: Some(body_direction.body_message(HttpBody {
+							body: data.slice(offset..end),
+							// Only the final piece of the final frame ends the stream.
+							end_of_stream: end_of_stream && last,
+						})),
+						metadata_context: metadata_context.as_deref().cloned(),
+						attributes: first_message.take_attributes_or_default(),
+						protocol_config: first_message.take_protocol_config(),
+						observability_mode: false,
+					})
+					.await
+					.map_err(|_| Error::RequestSend)?;
+					offset = end;
+					if last {
+						break;
+					}
 				}
-				let frame = frame.into_trailers().expect("already checked");
-				if let Some(trailer_slot) = &trailer_slot {
-					*trailer_slot.lock().expect("trailers mutex poisoned") = Some(frame.clone());
-				}
-				sent_end_stream = true;
-				body_direction.trailers_message(HttpTrailers {
-					trailers: to_header_map(&frame),
-				})
-			} else {
+				continue;
+			}
+			if !frame.is_trailers() {
 				// http_body::Frame only has data and trailers variants
 				unreachable!("Frame is neither data nor trailers")
-			});
+			}
+			if !send_trailers {
+				continue;
+			}
+			let frame = frame.into_trailers().expect("already checked");
+			if let Some(trailer_slot) = &trailer_slot {
+				*trailer_slot.lock().expect("trailers mutex poisoned") = Some(frame.clone());
+			}
+			sent_end_stream = true;
 			tx.send(ProcessingRequest {
-				request,
+				request: Some(body_direction.trailers_message(HttpTrailers {
+					trailers: to_header_map(&frame),
+				})),
 				metadata_context: metadata_context.as_deref().cloned(),
 				attributes: first_message.take_attributes_or_default(),
 				protocol_config: first_message.take_protocol_config(),
