@@ -50,30 +50,35 @@ pub const HASH_ALGORITHM_XXH64: &str = "xxh64";
 pub const PREFIX_CACHE_ENV: &str = "AGENTGATEWAY_EPP_PREFIX_CACHE";
 
 /// The process-wide [`PrefixCache`] used when a backend has none configured: the parsed
-/// [`PREFIX_CACHE_ENV`] if set and valid, otherwise [`PrefixCache::default`]. Read once.
-/// An invalid value is logged at warn and the default is used.
-pub fn default_from_env() -> Arc<PrefixCache> {
-	static DEFAULT: std::sync::OnceLock<Arc<PrefixCache>> = std::sync::OnceLock::new();
+/// [`PREFIX_CACHE_ENV`] if set, otherwise [`PrefixCache::default`]. Read once.
+///
+/// An invalid value is an error, not a silent fallback to the defaults: hashes computed
+/// with parameters the operator did not ask for would be rejected by the EPP, so requests
+/// fail with this message until the variable is fixed.
+pub fn default_from_env() -> Result<Arc<PrefixCache>, String> {
+	static DEFAULT: std::sync::OnceLock<Result<Arc<PrefixCache>, String>> =
+		std::sync::OnceLock::new();
 	DEFAULT
 		.get_or_init(|| {
 			let raw = match std::env::var(PREFIX_CACHE_ENV) {
 				Ok(v) if !v.trim().is_empty() => v,
-				_ => return Arc::new(PrefixCache::default()),
+				_ => return Ok(Arc::new(PrefixCache::default())),
 			};
-			match serde_json::from_str::<PrefixCache>(&raw).map_err(anyhow::Error::from) {
-				Ok(pc) => match pc.validate() {
-					Ok(()) => {
-						info!("{PREFIX_CACHE_ENV} set: overriding default EPP prefix-cache parameters");
-						Arc::new(pc)
-					},
-					Err(e) => {
-						warn!("ignoring {PREFIX_CACHE_ENV}, using defaults: {e}");
-						Arc::new(PrefixCache::default())
-					},
+			let parsed = serde_json::from_str::<PrefixCache>(&raw)
+				.map_err(|e| format!("invalid {PREFIX_CACHE_ENV}: invalid JSON: {e}"))
+				.and_then(|pc| {
+					pc.validate()
+						.map(|()| pc)
+						.map_err(|e| format!("invalid {PREFIX_CACHE_ENV}: {e}"))
+				});
+			match parsed {
+				Ok(pc) => {
+					info!("{PREFIX_CACHE_ENV} set: overriding default EPP prefix-cache parameters");
+					Ok(Arc::new(pc))
 				},
 				Err(e) => {
-					warn!("ignoring {PREFIX_CACHE_ENV}, using defaults: invalid JSON: {e}");
-					Arc::new(PrefixCache::default())
+					error!("{e}; inference requests will fail until it is fixed");
+					Err(e)
 				},
 			}
 		})
@@ -327,7 +332,14 @@ impl PrefixCacheComputer {
 			.to_string();
 
 		let prompts = if cfg.needs_render() {
-			self.render_tokens(body).await?
+			// Real tokens are required here, so a shape `/render` cannot serve is a failure,
+			// not a reason to hand the prompt to the EPP.
+			let Some(prompts) = self.render_tokens(body).await? else {
+				anyhow::bail!(
+					"request shape is not supported by the render token source (structured or multimodal content, or no messages/prompt)"
+				);
+			};
+			Some(prompts)
 		} else {
 			estimate_tokens(body)
 		};
@@ -509,123 +521,164 @@ impl PrefixCacheComputer {
 /// the EPP adopts the envelope's hashes as-is and never recomputes them, so the chain only
 /// has to be stable across requests hashed by the gateway.
 ///
-/// Returns `None` for shapes whose byte flattening is not reproduced here (multimodal
-/// content blocks, embeddings, responses API, ...); the EPP then estimates on its own.
+/// No JSON shape makes this give up: anything that is not the expected form (a `content`
+/// object, an `image_url` given as a bare string or nested differently, a non-list `tools`,
+/// ...) contributes its compact JSON instead, so the prompt is always hashed here and never
+/// has to be shipped to the EPP. The result is only empty when the request carries no prompt
+/// content at all.
 fn estimate_tokens(body: &Map<String, Value>) -> Option<Vec<Vec<u32>>> {
 	if let Some(messages) = body.get("messages") {
-		let messages = messages.as_array()?;
 		let mut out = Vec::new();
 		match body.get("tools") {
 			None | Some(Value::Null) => {},
 			// The EPP treats an empty list as no tools.
 			Some(Value::Array(tools)) if tools.is_empty() => {},
-			Some(tools @ Value::Array(_)) => serde_json::to_writer(&mut out, tools).ok()?,
-			Some(_) => return None,
+			Some(tools) => append_json(&mut out, tools),
 		}
-		for msg in messages {
-			let msg = msg.as_object()?;
-			if let Some(role) = msg.get("role").and_then(Value::as_str) {
-				out.extend_from_slice(role.as_bytes());
-			}
-			match msg.get("content") {
-				None | Some(Value::Null) => {},
-				Some(Value::String(content)) => out.extend_from_slice(content.as_bytes()),
-				Some(Value::Array(blocks)) => {
-					for block in blocks {
-						append_content_block(&mut out, block)?;
-					}
-				},
-				Some(_) => return None,
-			}
+		match messages {
+			Value::Array(messages) => {
+				for msg in messages {
+					append_message(&mut out, msg);
+				}
+			},
+			other => append_json(&mut out, other),
 		}
 		return Some(vec![pack_bytes(&out)]);
 	}
 	if let Some(prompt) = body.get("prompt") {
-		return match prompt {
-			Value::String(s) => Some(vec![pack_bytes(s.as_bytes())]),
+		return Some(match prompt {
+			Value::String(s) => vec![pack_bytes(s.as_bytes())],
 			Value::Array(items) if items.iter().all(Value::is_string) => {
 				let strings: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
 				if strings.len() > 1 {
 					// `estimateMultiStringCompletions`: one prompt per string.
-					Some(strings.iter().map(|s| pack_bytes(s.as_bytes())).collect())
+					strings.iter().map(|s| pack_bytes(s.as_bytes())).collect()
 				} else {
 					// Single-element array goes through `Prompt.PlainText()` = the string itself.
-					Some(vec![pack_bytes(
+					vec![pack_bytes(
 						strings.first().copied().unwrap_or_default().as_bytes(),
-					)])
+					)]
 				}
 			},
 			// Token-id prompts are passed through unchanged by the estimate backend too.
-			Value::Array(_) if prompt_is_token_ids(body) => prompt_token_ids(body),
-			_ => None,
-		};
-	}
-	// `/v1/embeddings` (`input`) and `/v1/responses` (`instructions` + `tools` + `input`).
-	// Serialized compactly with the client's key order; the envelope's hashes are adopted
-	// as-is, so this only has to be stable, not identical to the EPP's own estimate.
-	if let Some(input) = body.get("input") {
-		let mut out = Vec::new();
-		for key in ["instructions", "tools"] {
-			if let Some(v) = body.get(key) {
-				serde_json::to_writer(&mut out, v).ok()?;
-			}
-		}
-		match input {
-			Value::Null => return None,
-			Value::String(s) => out.extend_from_slice(s.as_bytes()),
-			// Embeddings accept token ids directly; hash them as they are.
-			Value::Array(items) if items.iter().all(Value::is_number) => {
-				return Some(vec![to_u32s(items)?]);
+			Value::Array(_) if prompt_is_token_ids(body) => {
+				prompt_token_ids(body).unwrap_or_else(|| vec![json_tokens(prompt)])
 			},
-			other => serde_json::to_writer(&mut out, other).ok()?,
-		}
-		if out.is_empty() {
-			return None;
-		}
-		return Some(vec![pack_bytes(&out)]);
+			other => vec![json_tokens(other)],
+		});
 	}
-	None
+	// `/v1/embeddings` (`input`) and `/v1/responses` (`instructions` + `tools` + `input`), and
+	// bodies with none of the three. Serialized compactly with the client's key order; the
+	// envelope's hashes are adopted as-is, so this only has to be stable, not identical to
+	// the EPP's own estimate.
+	let mut out = Vec::new();
+	for key in ["instructions", "tools"] {
+		if let Some(v) = body.get(key) {
+			append_json(&mut out, v);
+		}
+	}
+	match body.get("input") {
+		None | Some(Value::Null) => {},
+		Some(Value::String(s)) => out.extend_from_slice(s.as_bytes()),
+		// Embeddings accept token ids directly; hash them as they are.
+		Some(Value::Array(items)) if !items.is_empty() && items.iter().all(Value::is_number) => {
+			match to_u32s(items) {
+				Some(ids) => return Some(vec![ids]),
+				None => append_json(&mut out, &Value::Array(items.clone())),
+			}
+		},
+		Some(other) => append_json(&mut out, other),
+	}
+	Some(vec![pack_bytes(&out)])
+}
+
+/// Serializing a `Value` into memory cannot fail.
+fn append_json(out: &mut Vec<u8>, value: &Value) {
+	let _ = serde_json::to_writer(out, value);
+}
+
+fn json_tokens(value: &Value) -> Vec<u32> {
+	let mut raw = Vec::new();
+	append_json(&mut raw, value);
+	pack_bytes(&raw)
+}
+
+/// Append one chat message: its role, then its content.
+fn append_message(out: &mut Vec<u8>, msg: &Value) {
+	let Some(obj) = msg.as_object() else {
+		append_json(out, msg);
+		return;
+	};
+	if let Some(role) = obj.get("role").and_then(Value::as_str) {
+		out.extend_from_slice(role.as_bytes());
+	}
+	match obj.get("content") {
+		None | Some(Value::Null) => {},
+		Some(Value::String(content)) => out.extend_from_slice(content.as_bytes()),
+		Some(Value::Array(blocks)) => {
+			for block in blocks {
+				append_content_block(out, block);
+			}
+		},
+		Some(other) => append_json(out, other),
+	}
 }
 
 /// Append one chat content block to the pseudo-token byte stream. Text contributes its text;
 /// multimodal blocks contribute their asset reference verbatim (the base64 data URL of an
 /// image, an audio payload, ...), which is what makes the block's content part of the hash.
-/// Unknown block types contribute their compact JSON so an unfamiliar shape still hashes
-/// instead of forcing the whole prompt back to the EPP.
-fn append_content_block(out: &mut Vec<u8>, block: &Value) -> Option<()> {
-	let obj = block.as_object()?;
+/// Anything else contributes its compact JSON.
+fn append_content_block(out: &mut Vec<u8>, block: &Value) {
+	let Some(obj) = block.as_object() else {
+		match block {
+			Value::String(text) => out.extend_from_slice(text.as_bytes()),
+			other => append_json(out, other),
+		}
+		return;
+	};
 	match obj.get("type").and_then(Value::as_str) {
-		Some("text") => {
-			if let Some(text) = obj.get("text").and_then(Value::as_str) {
-				out.extend_from_slice(text.as_bytes());
-			}
+		Some("text") => match obj.get("text") {
+			None | Some(Value::Null) => {},
+			Some(Value::String(text)) => out.extend_from_slice(text.as_bytes()),
+			Some(other) => append_json(out, other),
 		},
-		Some("image_url") => append_nested_str(out, obj, "image_url", "url")?,
-		Some("video_url") => append_nested_str(out, obj, "video_url", "url")?,
+		Some("image_url") => append_asset(out, block, obj, "image_url", "url"),
+		Some("video_url") => append_asset(out, block, obj, "video_url", "url"),
 		Some("input_audio") => {
-			if let Some(audio) = obj.get("input_audio").and_then(Value::as_object) {
-				if let Some(data) = audio.get("data").and_then(Value::as_str) {
-					out.extend_from_slice(data.as_bytes());
-				}
-				if let Some(format) = audio.get("format").and_then(Value::as_str) {
-					out.extend_from_slice(format.as_bytes());
-				}
+			let audio = obj.get("input_audio").and_then(Value::as_object);
+			let data = audio.and_then(|a| a.get("data")).and_then(Value::as_str);
+			let format = audio.and_then(|a| a.get("format")).and_then(Value::as_str);
+			if data.is_none() && format.is_none() {
+				append_json(out, block);
+			} else {
+				out.extend_from_slice(data.unwrap_or_default().as_bytes());
+				out.extend_from_slice(format.unwrap_or_default().as_bytes());
 			}
 		},
-		_ => serde_json::to_writer(out, block).ok()?,
+		_ => append_json(out, block),
 	}
-	Some(())
 }
 
-fn append_nested_str(
+/// Append an asset reference: `{"image_url": {"url": "data:..."}}`, the bare-string form
+/// `{"image_url": "data:..."}`, or the whole block's JSON for any other nesting.
+fn append_asset(
 	out: &mut Vec<u8>,
+	block: &Value,
 	obj: &Map<String, Value>,
 	outer: &str,
 	inner: &str,
-) -> Option<()> {
-	let value = obj.get(outer)?.as_object()?.get(inner)?.as_str()?;
-	out.extend_from_slice(value.as_bytes());
-	Some(())
+) {
+	let value = obj.get(outer);
+	let reference = value.and_then(Value::as_str).or_else(|| {
+		value
+			.and_then(Value::as_object)
+			.and_then(|o| o.get(inner))
+			.and_then(Value::as_str)
+	});
+	match reference {
+		Some(reference) => out.extend_from_slice(reference.as_bytes()),
+		None => append_json(out, block),
+	}
 }
 
 /// `tokenizer.packBytes`: zero-pad to 4 bytes, read little-endian `u32`s.
@@ -892,23 +945,63 @@ mod tests {
 	}
 
 	#[test]
-	fn estimate_tokens_fail_open_on_unsupported_shapes() {
-		// tools that are not a list
-		assert_eq!(
-			estimate_tokens(&body(
-				r#"{"messages":[{"role":"user","content":"x"}],"tools":"nope"}"#
-			)),
-			None
-		);
-		// no messages, prompt or input
-		assert_eq!(estimate_tokens(&body(r#"{"foo":"x"}"#)), None);
+	fn estimate_tokens_never_give_up_on_a_shape() {
+		let tokens = |json: &str| estimate_tokens(&body(json)).unwrap();
+		let hashed = |json: &str| !tokens(json).concat().is_empty();
 		// tools: null is treated as absent
-		assert!(
-			estimate_tokens(&body(
-				r#"{"messages":[{"role":"user","content":"x"}],"tools":null}"#
-			))
-			.is_some()
+		assert_eq!(
+			tokens(r#"{"messages":[{"role":"user","content":"x"}],"tools":null}"#),
+			tokens(r#"{"messages":[{"role":"user","content":"x"}]}"#)
 		);
+		// Malformed shapes are hashed as JSON instead of sending the prompt to the EPP.
+		for json in [
+			r#"{"messages":[{"role":"user","content":"x"}],"tools":"nope"}"#,
+			r#"{"messages":"not a list"}"#,
+			r#"{"messages":["not an object"]}"#,
+			r#"{"messages":[{"role":"user","content":{"text":"x"}}]}"#,
+			r#"{"messages":[{"role":"user","content":["bare string block"]}]}"#,
+			r#"{"prompt":["a",1,{"b":2}]}"#,
+			r#"{"prompt":{"text":"x"}}"#,
+			r#"{"input":[1.5,-2]}"#,
+			r#"{"tools":[{"type":"function"}]}"#,
+		] {
+			assert!(hashed(json), "not hashed: {json}");
+		}
+		// Different malformed content still hashes differently.
+		assert_ne!(
+			tokens(r#"{"messages":[{"role":"user","content":{"text":"x"}}]}"#),
+			tokens(r#"{"messages":[{"role":"user","content":{"text":"y"}}]}"#)
+		);
+		// No prompt content at all: nothing to hash.
+		assert!(tokens(r#"{"foo":"x"}"#).concat().is_empty());
+		assert!(tokens(r#"{"input":null}"#).concat().is_empty());
+	}
+
+	/// Clients nest the image URL in different ways; every one must hash, and must depend on
+	/// the image payload.
+	#[test]
+	fn estimate_tokens_accept_any_image_url_nesting() {
+		let one = |url_json: &str| {
+			estimate_tokens(&body(&format!(
+				r#"{{"messages":[{{"role":"user","content":[{{"text":"t","type":"text"}},{{"image_url":{url_json},"type":"image_url"}}]}}]}}"#
+			)))
+			.unwrap()
+		};
+		let standard = one(r#"{"url":"data:image/png;base64,AAA"}"#);
+		// The bare-string form carries the same reference, so it hashes the same.
+		assert_eq!(one(r#""data:image/png;base64,AAA""#), standard);
+		for shape in [
+			r#"{"url":"data:image/png;base64,AAA"}"#,
+			r#""data:image/png;base64,AAA""#,
+			r#"{"url":{"url":"data:image/png;base64,AAA"}}"#,
+			r#"{"data":"data:image/png;base64,AAA"}"#,
+		] {
+			assert_ne!(
+				one(shape),
+				one(&shape.replace("AAA", "BBB")),
+				"shape ignores the image payload: {shape}"
+			);
+		}
 	}
 
 	/// `tools` are hashed by the gateway (leading the byte stream) instead of forcing the

@@ -61,11 +61,24 @@ system 消息之前）。所以它既占 input token，也决定 KV 缓存前缀
 同一张图 + 同一段文字得到相同 hash，换一张图得到不同 hash；hash 算完后整个 `messages`（含 base64）随投影
 一起丢弃。token id 只作为本地算 hash 的中间值，任何时候都不会发给 EPP（`shipTokens` 默认关闭）。
 
-### 仍会把正文发给 EPP 的情况
+### 不能投影时一律报错（第三轮，2026-12-03）
 
-- `approximateTokenSource: render` 时 content 为数组的 chat（precise 链的形状限制）
-- `/render` 调用失败或超时
-- body 不是 JSON 对象、或超过网关 `maxBufferSize`（这类请求不做投影，按客户端原始分块流式转发）
+投影开关打开后，prompt 正文不再以任何方式发给 EPP：能算 hash 就只发信封，不能就拒绝请求。
+
+| 情况 | 结果 |
+|---|---|
+| body 是 JSON 对象（任何形状），含单层 gzip / deflate / br / zstd 压缩体 | 只发信封 |
+| body 不是 JSON，或顶层不是对象；POST / PUT / PATCH 没有 body | 400 `invalid request body: …` |
+| 多重编码、未知编码、解压失败 | 500 `cannot decode request body: …` |
+| body（或解压后）超过 `maxBufferSize` | 500 `request body too large: …` |
+| `prefixCache` 配置非法（含 `AGENTGATEWAY_EPP_PREFIX_CACHE` 写错） | 500 `invalid prefixCache configuration: …` |
+| 算 hash 失败（只在开 precise 链时：`/render` 不可达、形状不支持） | 500 `cannot compute prefix-cache hashes: …` |
+
+- 错误文本前带 `ext_proc failed:`，访问日志 `reason` 为 `ExtProc`。
+- 认不出的形状（`image_url` 为裸字符串或多层嵌套、`content` 为对象、`tools` 不是数组等）按紧凑 JSON 参与 hash，
+  不再回退；标准形状的 hash 值不变。
+- 压缩体只为算 hash 解压，上游收到的仍是客户端原始压缩体和原始 `Content-Encoding`。
+- 没有 body 的 GET / HEAD / OPTIONS / DELETE 照旧放行；没有任何 prompt 内容的请求只发标量字段、不带信封。
 
 ## 使用方法
 
@@ -129,7 +142,8 @@ spec:
 - **gRPC 消息大小**：`epp-parser-fix1` 起，发给 EPP 的 body 消息按 256 KiB 切片（常量
   `EXTPROC_BODY_CHUNK_BYTES`），不需要调整 EPP 的 `--grpc-max-recv-msg-size`。更早的镜像
   `v1.6.0-3_epp_parser` 存在超过 4 MiB 返回 500 的问题，见"失败原因"第 3 条。
-- **超过网关 `maxBufferSize` 的请求不走投影**：网关读不完整个 body 就不算 hash，按原始方式把 body 流式发给 EPP。
+- **超过网关 `maxBufferSize` 的请求返回 500**（第三轮起）：网关读不完整个 body 就算不了 hash。上线前确认
+  `maxBufferSize` 大于最大请求（压缩请求按解压后大小算）。
 - **token 数是估算值**：`estimate` 模式下 = 字节数 / 4，与真实 tokenizer 有偏差（模板额外加的工具调用说明没有
   计入，JSON 外层包装多算了一点，两者方向相反）。按 token 数设阈值的插件（如 `compute-token-admitter`）要留意。
 

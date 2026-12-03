@@ -105,8 +105,20 @@ struct RequestLoopContext<'a> {
 pub enum Error {
 	#[error("failed to send request")]
 	RequestSend,
-	#[error("no more response messages")]
-	NoMoreResponses,
+	#[error("failed to send request: {0}")]
+	RequestSendReason(String),
+	#[error("invalid request body: {0}")]
+	InvalidRequestBody(String),
+	#[error("cannot decode request body: {0}")]
+	RequestBodyEncoding(String),
+	#[error("request body too large: {0}")]
+	RequestBodyTooLarge(String),
+	#[error("invalid prefixCache configuration: {0}")]
+	PrefixCacheConfig(String),
+	#[error("cannot compute prefix-cache hashes: {0}")]
+	PrefixCacheCompute(String),
+	#[error("no more response messages ({0})")]
+	NoMoreResponses(String),
 	#[error("no more responses")]
 	ResponseDropped,
 	#[error("failed to buffer body: {0}")]
@@ -240,6 +252,9 @@ pub struct InferencePoolRouter {
 	ext_proc: Option<ExtProcInstance>,
 	destination_mode: InferenceRoutingDestinationMode,
 	prefix_cache: Option<epp_prefix::PrefixCacheComputer>,
+	// Set when the projection channel is on but its prefix-cache configuration is unusable.
+	// Requests fail with it rather than run without hashes.
+	prefix_cache_error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -255,23 +270,26 @@ impl InferenceRouting {
 		// With the projection channel on, the gateway always computes prefix-cache hashes for
 		// the EPP: the backend's `prefixCache` if set, otherwise the process-wide default
 		// (approximate chain over estimate pseudo-tokens; precise off). Off: nothing is computed.
-		let prefix_cache = if epp_body_projection_enabled() {
-			let pc = self
-				.prefix_cache
-				.clone()
-				.unwrap_or_else(epp_prefix::default_from_env);
-			epp_prefix::PrefixCacheComputer::new(pc)
-				.inspect_err(|e| warn!("invalid prefixCache config, EPP will compute hashes: {e}"))
-				.ok()
+		let (prefix_cache, prefix_cache_error) = if epp_body_projection_enabled() {
+			let computer = match self.prefix_cache.clone() {
+				Some(pc) => Ok(pc),
+				None => epp_prefix::default_from_env(),
+			}
+			.and_then(|pc| epp_prefix::PrefixCacheComputer::new(pc).map_err(|e| format!("{e:#}")));
+			match computer {
+				Ok(computer) => (Some(computer), None),
+				Err(e) => (None, Some(e)),
+			}
 		} else {
 			if self.prefix_cache.is_some() {
 				warn!("prefixCache configured but {EPP_BODY_PROJECTION_ENV} is not set; ignoring");
 			}
-			None
+			(None, None)
 		};
 		InferencePoolRouter {
 			destination_mode: self.destination_mode,
 			prefix_cache,
+			prefix_cache_error,
 			ext_proc: Some(ExtProcInstance::new(
 				client,
 				SimpleBackendReferenceWithPolicies {
@@ -312,10 +330,31 @@ impl InferencePoolRouter {
 		// Projection channel: send the EPP only the body fields it needs; the upstream gets
 		// the original body back afterwards, keeping just the EPP's header mutations.
 		// Off by default (see EPP_BODY_PROJECTION_ENV): the body streams to the EPP as-is.
+		if let Some(reason) = &self.prefix_cache_error {
+			return Err(ProxyError::ExtProc(Error::PrefixCacheConfig(
+				reason.clone(),
+			)));
+		}
 		let original_body = if epp_body_projection_enabled() {
 			epp_body::project_for_epp(req, self.prefix_cache.as_ref())
 				.await
-				.map_err(|e| ProxyError::Processing(anyhow!("failed to read request body: {e}")))?
+				.map_err(|e| match e {
+					epp_body::ProjectionError::Read(e) => {
+						ProxyError::Processing(anyhow!("failed to read request body: {e}"))
+					},
+					epp_body::ProjectionError::InvalidBody(reason) => {
+						ProxyError::ExtProc(Error::InvalidRequestBody(reason))
+					},
+					epp_body::ProjectionError::Encoding(reason) => {
+						ProxyError::ExtProc(Error::RequestBodyEncoding(reason))
+					},
+					epp_body::ProjectionError::TooLarge(reason) => {
+						ProxyError::ExtProc(Error::RequestBodyTooLarge(reason))
+					},
+					epp_body::ProjectionError::Hash(reason) => {
+						ProxyError::ExtProc(Error::PrefixCacheCompute(reason))
+					},
+				})?
 		} else {
 			None
 		};
@@ -496,6 +535,9 @@ struct ExtProcInstance {
 	rx_resp_for_request: Option<Receiver<ProcessingResponse>>,
 	rx_resp_for_response: Option<Receiver<ProcessingResponse>>,
 	cleanly_closed: Arc<AtomicBool>,
+	// Why the processor's response stream ended, recorded by the reader task so a request
+	// waiting on it can say so instead of only "no more response messages".
+	close_reason: Arc<Mutex<Option<String>>>,
 	metadata_context: Option<HashMap<String, HashMap<String, Arc<cel::Expression>>>>,
 	req_attributes: Option<HashMap<String, Arc<cel::Expression>>>,
 	resp_attributes: Option<HashMap<String, Arc<cel::Expression>>>,
@@ -533,6 +575,7 @@ impl ExtProcInstance {
 			rx_resp_for_request: None,
 			rx_resp_for_response: None,
 			cleanly_closed: Arc::new(AtomicBool::new(false)),
+			close_reason: Arc::new(Mutex::new(None)),
 			metadata_context,
 			req_attributes,
 			resp_attributes,
@@ -552,6 +595,7 @@ impl ExtProcInstance {
 		};
 		let failure_mode = self.failure_mode;
 		let cleanly_closed = self.cleanly_closed.clone();
+		let close_reason = self.close_reason.clone();
 		let span_client = self.span_client.clone();
 		let span_target = self.span_target.clone();
 		let (tx_req, mut rx_req) = tokio::sync::mpsc::channel(10);
@@ -582,6 +626,8 @@ impl ExtProcInstance {
 						span.record_grpc_error(&e);
 					}
 					warn!(?failure_mode, "failed to initialize extproc client: {e:?}");
+					*close_reason.lock().expect("close reason mutex poisoned") =
+						Some(format!("failed to open stream: {e:?}"));
 					return;
 				},
 			};
@@ -600,6 +646,8 @@ impl ExtProcInstance {
 							span.record_grpc_status(tonic::Code::Ok);
 						}
 						cleanly_closed.store(true, Ordering::Relaxed);
+						*close_reason.lock().expect("close reason mutex poisoned") =
+							Some("processor closed the stream".to_string());
 						return;
 					},
 					Err(error) => {
@@ -607,6 +655,8 @@ impl ExtProcInstance {
 							span.record_grpc_error(&error);
 						}
 						warn!(%error, "ext_proc response stream failed");
+						*close_reason.lock().expect("close reason mutex poisoned") =
+							Some(format!("stream error: {error:?}"));
 						return;
 					},
 				}
@@ -646,6 +696,16 @@ impl ExtProcInstance {
 		Ok(())
 	}
 
+	/// Why the processor's stream is gone, for error messages.
+	fn close_reason(&self) -> String {
+		self
+			.close_reason
+			.lock()
+			.expect("close reason mutex poisoned")
+			.clone()
+			.unwrap_or_else(|| "stream closed".to_string())
+	}
+
 	async fn send_request(&mut self, req: ProcessingRequest) -> Result<(), Error> {
 		let result = self
 			.tx_req
@@ -654,11 +714,14 @@ impl ExtProcInstance {
 			.send(req)
 			.await
 			.map_err(|_| Error::RequestSend);
-		if result.is_err() && self.cleanly_closed.load(Ordering::Relaxed) {
-			self.skipped = true;
-			return Ok(());
+		match result {
+			Ok(()) => Ok(()),
+			Err(_) if self.cleanly_closed.load(Ordering::Relaxed) => {
+				self.skipped = true;
+				Ok(())
+			},
+			Err(_) => Err(Error::RequestSendReason(self.close_reason())),
 		}
-		result
 	}
 
 	fn request_sender(&self) -> Result<Sender<ProcessingRequest>, Error> {
@@ -826,11 +889,18 @@ impl ExtProcInstance {
 	}
 
 	async fn recv_response_loop_message(
+		&self,
 		rx: &mut Receiver<ProcessingResponse>,
 	) -> Result<ResponseLoopMessage, Error> {
 		let Some(presp) = rx.recv().await else {
 			trace!("done receiving response");
-			return Err(Error::NoMoreResponses);
+			let reason = self
+				.close_reason
+				.lock()
+				.expect("close reason mutex poisoned")
+				.clone()
+				.unwrap_or_else(|| "stream closed".to_string());
+			return Err(Error::NoMoreResponses(format!("response phase: {reason}")));
 		};
 		if let Some(dr) = to_immediate_response(&presp) {
 			trace!("got immediate response in request handler");
@@ -1197,7 +1267,7 @@ impl ExtProcInstance {
 				self.skipped = true;
 				return Ok((req, None));
 			}
-			return Err(Error::RequestSend);
+			return Err(Error::RequestSendReason(self.close_reason()));
 		}
 
 		let tx = self.tx_req.clone();
@@ -1305,7 +1375,13 @@ impl ExtProcInstance {
 					return Ok((req, None));
 				}
 				trace!("done receiving request");
-				return Err(Error::NoMoreResponses);
+				let reason = self
+					.close_reason
+					.lock()
+					.expect("close reason mutex poisoned")
+					.clone()
+					.unwrap_or_else(|| "stream closed".to_string());
+				return Err(Error::NoMoreResponses(format!("request phase: {reason}")));
 			};
 			if let Some(resp) = to_immediate_response(&presp) {
 				trace!("got immediate response in request handler");
@@ -1870,7 +1946,22 @@ impl ExtProcInstance {
 			.take()
 			.expect("mutate_response called twice");
 		loop {
-			let msg = Self::recv_response_loop_message(&mut rx).await?;
+			let msg = match self.recv_response_loop_message(&mut rx).await {
+				Ok(msg) => msg,
+				Err(Error::NoMoreResponses(_)) if response_body_mode == BodySendMode::None => {
+					// With the response body mode off the processor is only consulted to pick an
+					// endpoint, and that decision is already made. A processor that closes the
+					// stream while the response is in flight (restart, idle connection dropped,
+					// eviction) must not turn a successful response into an error: nothing has
+					// been relayed yet, so restore the original body and pass through.
+					warn!("ext_proc stream ended before the response decision; passing the response through");
+					if let Some(original) = pending_response_body.take() {
+						resp.body_mut().restore_content(original);
+					}
+					return Ok((resp, None));
+				},
+				Err(error) => return Err(error),
+			};
 			let (transitioned, eos, streamed_body_mutation) = match msg {
 				ResponseLoopMessage::Immediate(dr) => return Ok((resp, Some(dr))),
 				ResponseLoopMessage::Processing(presp) => {

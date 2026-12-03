@@ -393,6 +393,7 @@ impl ProxyError {
 				http::auth::BackendAuthError::CredentialProvider(_) => StatusCode::BAD_GATEWAY,
 			},
 			ProxyError::InvalidBackendType => StatusCode::INTERNAL_SERVER_ERROR,
+			ProxyError::ExtProc(ext_proc::Error::InvalidRequestBody(_)) => StatusCode::BAD_REQUEST,
 			ProxyError::ExtProc(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			ProxyError::CsrfValidationFailed => StatusCode::FORBIDDEN,
 
