@@ -393,3 +393,96 @@ EPP 以 gRPC 错误（而不是 ImmediateResponse）结束流、网关到 EPP �
   - body < 4 MiB 时是 `maximum context length is 131072 tokens`（base64 按 4 字符 1 token 计，几百 KB 的图片
     就超限）。
   直接请求模型 Pod（绕过网关）表现相同，可以确认这些 400 与网关无关。
+
+## 第三轮：投影的完整判定矩阵（2026-12-03）
+
+目标：投影开关打开后，任何情况下都不把 prompt 正文发给 EPP。
+
+### 修改前后
+
+| 结果 | 修改前（fix1 / fix2） | 修改后（`v1.6.0-5-g75f2a45b`） |
+|---|---|---|
+| 只发信封 | 仅标准形状 | 所有 JSON 对象形状 |
+| 投影但带正文（静默） | 形状不认识时 | 不存在 |
+| 完全不投影（静默） | 压缩体、超上限、非 JSON | 不存在（改为报错） |
+
+### 逐条
+
+| 情况 | 修改前 | 修改后 |
+|---|---|---|
+| 标准 chat / completions / embeddings / responses | 信封 | 信封 |
+| `image_url` 为裸字符串 | 带正文 | 信封（提取字符串参与 hash） |
+| `image_url` 多层嵌套（`{"url":{"url":"..."}}`） | 带正文 | 信封（提取最内层字符串） |
+| `content` 是对象、content 块不是对象 | 带正文 | 信封（按紧凑 JSON 参与 hash） |
+| `tools` 不是数组 | 带正文 | 信封（按紧凑 JSON 参与 hash） |
+| `prompt` 是混合数组或对象 | 带正文 | 信封（按紧凑 JSON 参与 hash） |
+| 单层 gzip / deflate / br / zstd 压缩体 | 整块发给 EPP | 解压后算 hash，只发信封；上游仍收原始压缩体 |
+| 多重编码、未知编码、解压失败 | 整块发给 EPP | 500 `cannot decode request body: …` |
+| body 不是 JSON，或顶层不是对象 | 整块发给 EPP | 400 `invalid request body: …` |
+| POST / PUT / PATCH 无 body | 整块发给 EPP（空） | 400 `invalid request body: request body is required` |
+| body 或解压后超过 `maxBufferSize` | 整块流式发给 EPP | 500 `request body too large: … exceeds the gateway buffer limit of N bytes` |
+| `prefixCache` 配置非法 / `AGENTGATEWAY_EPP_PREFIX_CACHE` 写错 | warn + 用默认参数（带正文） | 500 `invalid prefixCache configuration: …` |
+| 算 hash 失败（仅 precise 链：`/render` 不可达或不支持该形状） | 带正文 | 500 `cannot compute prefix-cache hashes: …` |
+| 无 body 的 GET / HEAD / OPTIONS / DELETE | 不投影 | 不投影（无内容可发） |
+| 没有任何 prompt 内容（无 `messages`/`prompt`/`input`） | 带正文 | 只发标量字段，不带信封 |
+| 读 body 失败（客户端中断等） | 503 | 503 |
+
+### 改动
+
+| 文件 | 内容 |
+|---|---|
+| `epp_prefix.rs` | `estimate_tokens` 对所有 JSON 形状都产出字节流（认不出的块按紧凑 JSON）；`default_from_env` 返回 `Result`，非法配置不再回退默认值；`render` 模式下形状不支持时报错而不是返回 `None` |
+| `epp_body.rs` | 新增 `ProjectionError`（`Read` / `InvalidBody` / `Encoding` / `TooLarge` / `Hash`）；超过缓冲、解压失败、算 hash 失败都变成错误；无 body 的写请求报 400；压缩体解压后投影 |
+| `ext_proc.rs` | 新增 `InvalidRequestBody` / `RequestBodyEncoding` / `RequestBodyTooLarge` / `PrefixCacheConfig` / `PrefixCacheCompute` 错误；`NoMoreResponses` 和 `RequestSendReason` 带上断流原因；响应阶段断流（body 模式为 None 时）不再 500，透传响应 |
+| `proxy/mod.rs` | `InvalidRequestBody` 映射 400，其余 `ExtProc` 错误保持 500 |
+
+### 测试
+
+- 2249 个单测通过，其中与本轮相关：`unprojectable_requests_are_errors`、`odd_shapes_are_projected_to_an_envelope`、
+  `projection_errors_map_to_400_and_500`、`compressed_body_is_projected_and_restored`、
+  `estimate_tokens_never_give_up_on_a_shape`、`estimate_tokens_accept_any_image_url_nesting`、
+  `buffered_request_body_is_sent_in_bounded_messages`。
+- 标准形状的 hash 值不变，已有前缀索引不受影响。
+
+### 上线前需要确认
+
+1. `frontend.http.maxBufferSize` 必须大于最大请求（压缩请求按解压后大小），否则请求 500。
+2. `AGENTGATEWAY_EPP_PREFIX_CACHE` 必须合法，写错会导致所有推理请求 500（启动日志有 error）。
+3. 客户端若对大 body 做压缩，解压后的大小同样受 `maxBufferSize` 限制。
+
+## 附：10 秒 EPP 调用超时（issue #4146）
+
+`ext_proc failed: no more response messages` / `failed to send request` 的一个独立成因：v1.6.0 给所有策略调用
+（含 InferencePool 的 ext_proc）加了硬编码 10 秒 `BackendRequestTimeout`（`httpproxy.rs` 的
+`get_or_insert(BackendRequestTimeout(Duration::from_secs(10)))`），计时到 EPP 返回第一条 gRPC 响应为止。
+EPP 要收完整个请求体才回，所以在慢链路上大 body 必然超过 10 秒，返回 500，网关日志同时出现
+`failed to initialize extproc client: Status { message: "upstream call timeout", source: Some(UpstreamCallTimeout) }`。
+
+- v1.2.1 没有这行默认值，所以旧版本不受影响。
+- 上游修复 `aa22c8d0`（PR #4157）只让 `AgentgatewayPolicy` 能挂到 EPP Service 上，不改 10 秒默认值，且只在 v1.7.0+。
+- 控制器 v1.2.1 的 CRD 与 xDS 转换都支持 `backend.http.requestTimeout`，可以用锚定 HTTPRoute 绕开（见下方配置）。
+- 投影生效后不再受此影响：网关先读完 body、算完 hash 才打开到 EPP 的流，10 秒从流建立时开始计。
+
+### 锚定路由 + requestTimeout
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: epp-policy-anchor, namespace: <ns>}
+spec:
+  parentRefs: [{group: gateway.networking.k8s.io, kind: Gateway, name: <gateway>}]
+  rules:
+  - matches:
+    - path: {type: PathPrefix, value: /_epp-policy-anchor}
+      headers: [{type: Exact, name: X-Epp-Policy-Anchor, value: "disabled"}]
+    backendRefs: [{kind: Service, name: <epp-svc>, port: 9002, weight: 0}]
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata: {name: epp-call-timeout, namespace: <ns>}
+spec:
+  targetRefs: [{group: gateway.networking.k8s.io, kind: HTTPRoute, name: epp-policy-anchor}]
+  backend: {http: {requestTimeout: 330s}}
+```
+
+这条锚定路由不承接流量（路径和 header 都不会命中，权重 0），只用来让 policy 有挂载点。
